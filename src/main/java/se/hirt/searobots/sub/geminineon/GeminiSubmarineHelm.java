@@ -179,15 +179,20 @@ public final class GeminiSubmarineHelm {
 			desiredBearing = GeminiMath.normalizeBearing(desiredBearing + diff * blend);
 		}
 
-		// 2. Proactive hull & high-speed cliff shield (including wide lateral hull-beam sweep!)
+		// 2. Proactive hull & high-speed cliff shield (including bow-flank & wide lateral beam sweep!)
 		double sinH = Math.sin(heading), cosH = Math.cos(heading);
 		double floorCenter = terrain.elevationAt(pos.x(), pos.y());
-		double floorBow = terrain.elevationAt(pos.x() + sinH * 52.0, pos.y() + cosH * 52.0);
-		double floorStern = terrain.elevationAt(pos.x() - sinH * 50.0, pos.y() - cosH * 50.0);
-		double floorPort = terrain.elevationAt(pos.x() - cosH * 36.0, pos.y() + sinH * 36.0);
-		double floorStbd = terrain.elevationAt(pos.x() + cosH * 36.0, pos.y() - sinH * 36.0);
-		double floorUnderHull = Math.max(floorCenter,
-				Math.max(Math.max(floorBow, floorStern), Math.max(floorPort, floorStbd)));
+		double floorBow = terrain.elevationAt(pos.x() + sinH * 42.0, pos.y() + cosH * 42.0);
+		double floorBowFar = terrain.elevationAt(pos.x() + sinH * 60.0, pos.y() + cosH * 60.0);
+		double floorBowL = terrain.elevationAt(pos.x() + sinH * 36.0 - cosH * 18.0,
+				pos.y() + cosH * 36.0 + sinH * 18.0);
+		double floorBowR = terrain.elevationAt(pos.x() + sinH * 36.0 + cosH * 18.0,
+				pos.y() + cosH * 36.0 - sinH * 18.0);
+		double floorStern = terrain.elevationAt(pos.x() - sinH * 44.0, pos.y() - cosH * 44.0);
+		double floorPort = terrain.elevationAt(pos.x() - cosH * 32.0, pos.y() + sinH * 32.0);
+		double floorStbd = terrain.elevationAt(pos.x() + cosH * 32.0, pos.y() - sinH * 32.0);
+		double floorUnderHull = Math.max(Math.max(floorCenter, Math.max(floorBow, floorBowFar)),
+				Math.max(Math.max(floorBowL, floorBowR), Math.max(floorStern, Math.max(floorPort, floorStbd))));
 
 		double wallLookDist = Math.max(280.0, Math.abs(speed) * 36.0);
 		double cliffLimit = isSprint ? Math.min(-48.0, pos.z() - 22.0) : Math.min(-65.0, pos.z() - 35.0);
@@ -198,6 +203,8 @@ public final class GeminiSubmarineHelm {
 				isSprint);
 		boolean shallowAheadClose = hasShallowTerrainAlong(pos.x(), pos.y(), heading,
 				Math.max(280.0, wallLookDist * 0.85), shallowCloseLimit);
+		boolean sprintWallNear = isSprint && (hasShallowTerrainAlong(pos.x(), pos.y(), heading, 210.0, -48.0)
+				|| hasSteepCliffAlong(pos.x(), pos.y(), pos.z(), heading, 210.0, cliffLimit, true));
 		boolean inShallowNow = floorUnderHull > (isSprint ? -52.0 : -75.0);
 
 		if (inShallowNow || shallowAheadClose || cliffAheadClose || shallowOnDesired) {
@@ -226,17 +233,22 @@ public final class GeminiSubmarineHelm {
 			}
 		}
 
-		// Vertical seabed profile scan (center + wide lateral beam flanks to prevent ridge collisions)
+		// Vertical seabed profile scan (20m fine step near bow so needle-spire pinnacles NEVER slip through!)
 		double worstFloorAhead = floorUnderHull;
 		double lookAheadMax = Math.max(480.0, Math.abs(speed) * 54.0);
 		double slopeCredit = (propMode == PropulsionMode.NAV_GLIDE) ? 0.085 : (isSprint ? 0.055 : 0.075);
 		double sinD = Math.sin(desiredBearing), cosD = Math.cos(desiredBearing);
-		for (double d = 45.0; d <= lookAheadMax; d += 50.0) {
+		for (double d = 25.0; d <= lookAheadMax; d += (d < 225.0 ? 20.0 : 50.0)) {
 			double hx = pos.x() + sinH * d, hy = pos.y() + cosH * d;
 			double fH = terrain.elevationAt(hx, hy);
 			double fD = terrain.elevationAt(pos.x() + sinD * d, pos.y() + cosD * d);
 			double fSample = Math.max(fH, fD);
-			if (d <= 350.0) {
+			if (d <= 225.0) {
+				double fHL1 = terrain.elevationAt(hx - cosH * 18.0, hy + sinH * 18.0);
+				double fHR1 = terrain.elevationAt(hx + cosH * 18.0, hy - sinH * 18.0);
+				fSample = Math.max(fSample, Math.max(fHL1, fHR1));
+			}
+			if (d <= 360.0) {
 				double fHL = terrain.elevationAt(hx - cosH * 36.0, hy + sinH * 36.0);
 				double fHR = terrain.elevationAt(hx + cosH * 36.0, hy - sinH * 36.0);
 				fSample = Math.max(fSample, Math.max(fHL, fHR));
@@ -338,13 +350,19 @@ public final class GeminiSubmarineHelm {
 			// Emergency brake before beaching on an island — cuts turn radius in half (~103m at 5 m/s)!
 			throttleCmd = speed > 7.5 ? -0.35 : 0.0;
 			clutchEngaged = throttleCmd != 0.0;
-		} else if ((cliffAheadClose || shallowAheadClose || inShallowNow) && speed > 6.5
+		} else if (isSprint && (sprintWallNear || inShallowNow) && speed > 7.5
+				&& Math.abs(headingError) > Math.toRadians(28)) {
+			// During EVADE SPRINT, keep full 15 m/s until genuinely within 210m of a shallow wall,
+			// then ease to 0.55 to tighten turn radius without stalling or wedging into cliffs!
+			throttleCmd = 0.55;
+			clutchEngaged = true;
+		} else if (!isSprint && (cliffAheadClose || shallowAheadClose || inShallowNow) && speed > 6.5
 				&& Math.abs(headingError) > Math.toRadians(22)) {
-			throttleCmd = isSprint ? 0.35 : 0.12;
+			throttleCmd = 0.12;
 			clutchEngaged = true;
 		} else {
 			double cavLimit = Math.max(3.5, GeminiMath.subCavitationSpeed(pos.z()) - 0.5);
-			double turnSlowCap = (inShallowNow || shallowAheadClose) ? (isSprint ? 10.5 : 4.8)
+			double turnSlowCap = (inShallowNow || shallowAheadClose) ? (isSprint ? maxSubSpeed : 4.8)
 					: (Math.abs(headingError) > Math.toRadians(65) && !isSprint ? 6.5 : maxSubSpeed);
 
 			switch (propMode) {
@@ -494,13 +512,15 @@ public final class GeminiSubmarineHelm {
 
 	private boolean hasShallowTerrainAlong(double x, double y, double brg, double maxDist, double floorLimit) {
 		double sinB = Math.sin(brg), cosB = Math.cos(brg);
-		for (double d = 50.0; d <= maxDist; d += 50.0) {
+		for (double d = 25.0; d <= maxDist; d += (d < 225.0 ? 25.0 : 50.0)) {
 			double px = x + sinB * d;
 			double py = y + cosB * d;
 			if (terrain.elevationAt(px, py) > floorLimit)
 				return true;
 			if (d <= 250.0) {
-				if (terrain.elevationAt(px - cosB * 36.0, py + sinB * 36.0) > floorLimit
+				if (terrain.elevationAt(px - cosB * 18.0, py + sinB * 18.0) > floorLimit
+						|| terrain.elevationAt(px + cosB * 18.0, py - sinB * 18.0) > floorLimit
+						|| terrain.elevationAt(px - cosB * 36.0, py + sinB * 36.0) > floorLimit
 						|| terrain.elevationAt(px + cosB * 36.0, py - sinB * 36.0) > floorLimit)
 					return true;
 			}
@@ -512,10 +532,14 @@ public final class GeminiSubmarineHelm {
 		double x, double y, double z, double brg, double maxDist, double floorLimit, boolean isSprint) {
 		double sinB = Math.sin(brg), cosB = Math.cos(brg);
 		double climbSlope = isSprint ? 0.065 : 0.09;
-		for (double d = 50.0; d <= maxDist; d += 50.0) {
+		for (double d = 25.0; d <= maxDist; d += (d < 225.0 ? 25.0 : 50.0)) {
 			double px = x + sinB * d;
 			double py = y + cosB * d;
 			double f = terrain.elevationAt(px, py);
+			if (d <= 225.0) {
+				f = Math.max(f, terrain.elevationAt(px - cosB * 18.0, py + sinB * 18.0));
+				f = Math.max(f, terrain.elevationAt(px + cosB * 18.0, py - sinB * 18.0));
+			}
 			if (d <= 320.0) {
 				f = Math.max(f, terrain.elevationAt(px - cosB * 36.0, py + sinB * 36.0));
 				f = Math.max(f, terrain.elevationAt(px + cosB * 36.0, py - sinB * 36.0));

@@ -140,8 +140,8 @@ public final class GeminiTorpedoController implements TorpedoController {
 		processActiveReturns(tick, dt, flightTime, pos, input.activeSonarReturns());
 		processPassiveContacts(tick, flightTime, pos, input.sonarContacts());
 
-		// 3. Stealth-transit active sonar schedule: delay 220 dB pings until inside acquisition envelope (~1300m)
-		// so fast/cavitating targets (Fable, Sol, Carbon) don't hear a 2500m launch ping and run early!
+		// 3. Adaptive stealth-transit active sonar schedule: delay 220 dB pings until inside acquisition envelope
+		// (~1300m) vs quiet subs, but ping early vs fast/evading (>8.5 m/s) or diverging passive targets!
 		double distToEst = GeminiMath.dist3D(pos.x(), pos.y(), pos.z(), estX, estY, estZ);
 		double distFromLaunch = GeminiMath.dist2D(pos.x(), pos.y(), launchPos.x(), launchPos.y());
 		double distFromLauncher = GeminiMath.dist2D(pos.x(), pos.y(), launcherX, launcherY);
@@ -149,10 +149,15 @@ public final class GeminiTorpedoController implements TorpedoController {
 
 		boolean safeToPing = flightTime >= 5.0 && distFromLaunch > 260.0 && distFromLauncher > 320.0
 				&& (initialTargetDist < 900.0 || progressAlongLaunch > 0.30 * initialTargetDist);
-		double acquirePingDist = (mission.mode() == GeminiMission.Mode.SNAP) ? 1650.0
+		boolean fastTarget = mission.targetSpeed() > 8.5;
+		boolean passiveDiverged = Double.isFinite(lastPassiveBearing) && (tick - lastPassiveTick) * dt < 3.0
+				&& flightTime > 15.0
+				&& Math.abs(GeminiMath.angleDiff(lastPassiveBearing,
+						GeminiMath.bearing(pos.x(), pos.y(), estX, estY))) > Math.toRadians(16);
+		double acquirePingDist = (mission.mode() == GeminiMission.Mode.SNAP || fastTarget) ? 2300.0
 				: Math.clamp(Math.max(1300.0, mission.uncertaintyRadius() * 2.6), 1300.0, 2100.0);
-		boolean inAcquisitionZone = distToEst < acquirePingDist || flightTime > 62.0 || hasActiveLock
-				|| phase == Phase.SEARCH;
+		boolean inAcquisitionZone = distToEst < acquirePingDist || flightTime > (fastTarget ? 18.0 : 62.0)
+				|| hasActiveLock || phase == Phase.SEARCH || passiveDiverged;
 
 		if (safeToPing && inAcquisitionZone && input.activeSonarCooldownTicks() <= 0) {
 			output.activeSonarPing();
@@ -357,7 +362,7 @@ public final class GeminiTorpedoController implements TorpedoController {
 
 		// 9. Smart manual detonation fallback (only when genuinely out of fuel / post-CPA with low fuel!)
 		if (flightTime > 6.0 && distFromLauncher > 420.0 && !isInLauncherHemisphere(pos.x(), pos.y()) && freshActive) {
-			boolean dyingNextToTarget = (input.fuelRemaining() < 0.8 || speed < 3.6) && lastActiveRange < 44.0;
+			boolean dyingNextToTarget = (input.fuelRemaining() < 0.6 || speed < 3.6) && lastActiveRange < 54.0;
 			boolean grazingPass = input.fuelRemaining() < 15.0 && prevActiveRange < 24.0
 					&& lastActiveRange > prevActiveRange + 2.5 && lastActiveRange < 34.0;
 			if (dyingNextToTarget || grazingPass) {
@@ -426,7 +431,7 @@ public final class GeminiTorpedoController implements TorpedoController {
 			launcherY = 0.3 * launcherY + 0.7 * launcherObs.y();
 		}
 
-		double initialGate = Math.max(900.0, mission.uncertaintyRadius() * 1.8 + flightTime * 17.5);
+		double initialGate = Math.max(1250.0, mission.uncertaintyRadius() * 2.0 + flightTime * 22.0);
 		double lockGate = hasActiveLock ? Math.max(400.0, (tick - lastActiveTick) * dt * 20.0 + 160.0)
 				: (everLockedEnemy ? Math.max(550.0, (tick - lastActiveTick) * dt * 18.0 + 200.0) : initialGate);
 

@@ -333,7 +333,21 @@ public final class GeminiSonarSuite {
 			for (int i = 0; i < existingCount; i++) {
 				if (matched[i])
 					continue;
-				double diff = Math.abs(GeminiMath.angleDiff(c.bearing(), torpedoThreats.get(i).bearing));
+				var existing = torpedoThreats.get(i);
+				// Range-gated association: never let a 110m own counter-torpedo echo overwrite a 1800m enemy threat!
+				if (c.isActive() && c.range() > 0.0 && Double.isFinite(existing.activeRange)
+						&& (tick - existing.activeRangeTick) < 1850) {
+					double maxShift = Math.max(450.0, (tick - existing.activeRangeTick) * dt * 42.0 + 250.0);
+					if (Math.abs(c.range() - existing.activeRange) > maxShift) {
+						continue;
+					}
+				}
+				// Don't merge a close (<380m) active echo right after our own launch into an older enemy track!
+				if (!existing.confirmedOwn && c.isActive() && c.range() > 0.0 && c.range() < 380.0
+						&& ticksSinceLastOwnLaunch(tick) < 600 && (tick - existing.firstSeenTick) > 650) {
+					continue;
+				}
+				double diff = Math.abs(GeminiMath.angleDiff(c.bearing(), existing.bearing));
 				if (diff < bestDiff) {
 					bestDiff = diff;
 					bestIdx = i;
@@ -407,7 +421,7 @@ public final class GeminiSonarSuite {
 				t.prevBearing = c.bearing();
 				t.prevInBaffles = inBaffles;
 				t.prevSampleTick = tick;
-				int ownIdx = matchFreshOwnTorpedo(tick, pos, t, c);
+				int ownIdx = matchFreshOwnTorpedo(tick, pos, ownNl, t, c);
 				if (ownIdx >= 0) {
 					t.confirmedOwn = true;
 					t.matchedOwnIndex = ownIdx;
@@ -423,7 +437,7 @@ public final class GeminiSonarSuite {
 				}
 			}
 
-			t.possiblyOwnDeparting = isLikelyOwnDepartingTorpedo(tick, pos, t);
+			t.possiblyOwnDeparting = isLikelyOwnDepartingTorpedo(tick, pos, ownNl, t);
 			evaluateThreat(tick, dt, t);
 		}
 
@@ -431,16 +445,18 @@ public final class GeminiSonarSuite {
 		while (it.hasNext()) {
 			var t = it.next();
 			long unseen = tick - t.lastSeenTick;
-			// Keep active threats alive up to 32s through stern-baffle transitions while turning away!
-			long maxUnseen = (t.isActiveThreat && !t.confirmedOwn && !t.possiblyOwnDeparting) ? 1600L : 900L;
-			if (unseen > maxUnseen) {
+			// Active sonar cooldown is 15s (750 ticks); keep active incoming threats alive up to 60s (4 ping cycles)
+			// through stern-baffle / ridge shadows while sprinting straight away, expiring only on fuel exhaustion!
+			double age = (tick - t.firstSeenTick) * dt;
+			long maxUnseen = (t.isActiveThreat && !t.confirmedOwn && !t.possiblyOwnDeparting) ? 3000L : 900L;
+			if (unseen > maxUnseen || age > 248.0) {
 				it.remove();
 			} else if (unseen > 0) {
 				if (t.possiblyOwnDeparting && unseen > 150) {
 					t.isActiveThreat = false;
 					t.threatScore = 0.0;
-				} else if (unseen > 400) {
-					t.threatScore *= 0.997;
+				} else if (unseen > 600) {
+					t.threatScore *= 0.998;
 				}
 			}
 		}
@@ -452,7 +468,8 @@ public final class GeminiSonarSuite {
 		boolean recentPing = (tick - t.lastPingTick) < 100;
 		boolean closingSe = t.smoothedSeRate > 0.05;
 		boolean constantBearing = Math.abs(t.smoothedBearingRate) < Math.toRadians(4.5);
-		boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 800;
+		// Active sonar cooldown is 15s (750 ticks): allow 2.4 cycles (37s) before expiring active range!
+		boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 1850;
 
 		if (t.confirmedOwn) {
 			boolean stillActiveOwn = t.matchedOwnIndex >= 0 && t.matchedOwnIndex < ownTorpedoes.size()
@@ -488,32 +505,30 @@ public final class GeminiSonarSuite {
 			return;
 		}
 
-		// Physics fuel-starvation filter: ignore harass torpedoes fired from 4000-5500m that cannot catch us!
+		// Conservative physics fuel-starvation filter: ONLY dismiss a torpedo if it genuinely CANNOT catch us
+		// even if we stop sprinting and turn straight toward it!
 		if (hasFreshRange) {
-			boolean cannotReachEvenStationary = t.activeRange > remFuelMax * 23.2 + 120.0;
-			boolean harmlessLongRange = t.activeRange > 3150.0 && t.activeRange > remFuelMax * 19.5 + 150.0;
-			boolean alreadyStarved = t.activeRange > 2200.0 && Double.isFinite(t.closingSpeed)
-					&& t.closingSpeed < 4.5 && t.activeRange > remFuelMax * 14.5;
-			if (cannotReachEvenStationary || harmlessLongRange || alreadyStarved) {
+			boolean cannotReachEvenIfWeSlow = t.activeRange > remFuelMax * 35.0 + 500.0;
+			if (cannotReachEvenIfWeSlow) {
 				t.isActiveThreat = false;
 				t.threatScore = 0.0;
 				return;
 			}
 		} else {
-			// Before active range confirmation: if real active echo proves enemy is >3850m away and torpedo
-			// is newly launched & faint, don't let 5000m spam torps kite us away from closing!
+			// Only ignore ultra-distant (>5400m) spam shots that literally exceed max 240s torpedo range (~5470m)!
 			double minEnemyRange = minPossibleEnemyRange(tick);
-			if (Double.isFinite(minEnemyRange) && minEnemyRange > 3850.0 && age < 65.0 && t.signalExcess < 38.0) {
+			if (Double.isFinite(minEnemyRange) && minEnemyRange > 5400.0 && age < 45.0 && t.signalExcess < 30.0) {
 				t.isActiveThreat = false;
 				t.threatScore = 0.0;
 				return;
 			}
 		}
 
-		boolean clearlyReceding = age > 10.0 && t.smoothedSeRate < -0.35 && t.signalExcess < 36.0 && !recentPing
-				&& (!hasFreshRange || t.activeRange > 1400.0);
+		boolean clearlyReceding = age > 18.0 && t.smoothedSeRate < -0.45 && t.signalExcess < 32.0 && !recentPing
+				&& (!hasFreshRange || (t.activeRange > 2200.0 && (!Double.isFinite(t.closingSpeed) || t.closingSpeed < -2.0)));
 		t.isActiveThreat = !clearlyReceding
-				&& (t.signalExcess > 16.0 || closingSe || recentPing || (!t.possiblyOwnDeparting && age < 15.0));
+				&& (t.signalExcess > 16.0 || closingSe || recentPing || (!t.possiblyOwnDeparting && age < 15.0)
+						|| (hasFreshRange && t.activeRange < remFuelMax * 25.0));
 
 		if (!t.isActiveThreat) {
 			t.threatScore = 0.0;
@@ -529,6 +544,8 @@ public final class GeminiSonarSuite {
 			score += 15.0;
 		if (t.signalExcess > 46.0)
 			score += 18.0;
+		if (hasFreshRange && t.activeRange < 1500.0)
+			score += 25.0;
 		t.threatScore = score;
 	}
 
@@ -541,15 +558,16 @@ public final class GeminiSonarSuite {
 		return false;
 	}
 
-	private int matchFreshOwnTorpedo(long tick, Vec3 pos, TorpedoThreat t, SonarContact c) {
+	private int matchFreshOwnTorpedo(long tick, Vec3 pos, double ownNl, TorpedoThreat t, SonarContact c) {
 		int bestIdx = -1;
 		double bestDiff = Double.POSITIVE_INFINITY;
+		double minOwnSe = Math.max(6.0, 80.0 - ownNl);
 		for (int i = ownTorpedoes.size() - 1; i >= 0; i--) {
 			var rec = ownTorpedoes.get(i);
 			if (!rec.active || isOwnRecordAlreadyClaimed(i))
 				continue;
 			double elapsed = (tick - rec.launchTick) * 0.02;
-			if (elapsed < 1.8 || elapsed > 12.0)
+			if (elapsed < 1.6 || elapsed > 12.0)
 				continue;
 			double expBrg = GeminiMath.bearing(pos.x(), pos.y(), rec.estX, rec.estY);
 			double tgtBrg = GeminiMath.bearing(pos.x(), pos.y(), rec.targetX, rec.targetY);
@@ -561,16 +579,16 @@ public final class GeminiSonarSuite {
 			double midArcBrg = GeminiMath.normalizeBearing(
 					rec.launchBearing + 0.5 * GeminiMath.angleDiff(tgtBrg, rec.launchBearing));
 			bestAngle = Math.min(bestAngle, Math.abs(GeminiMath.angleDiff(t.bearing, midArcBrg)));
-			if (bestAngle >= Math.toRadians(48))
+			if (bestAngle >= Math.toRadians(52))
 				continue;
 
 			boolean closeEnough;
 			if (c.isActive() && c.range() > 0.0) {
-				closeEnough = c.range() < elapsed * 25.0 + 180.0;
+				closeEnough = c.range() < elapsed * 25.0 + 200.0;
 			} else {
-				// Just exited bow tube (1.8-12s): strong SE (>25 dB) and NOT already cruising at 21+ m/s right at launch!
+				// Just exited bow tube (1.6-12s): self-noise-aware SE threshold so 15 m/s launches match cleanly!
 				boolean speedConsistent = c.estimatedSpeed() <= 0.0 || c.estimatedSpeed() < 19.5 || elapsed > 6.0;
-				closeEnough = c.signalExcess() >= 25.0 && speedConsistent;
+				closeEnough = c.signalExcess() >= minOwnSe && speedConsistent;
 			}
 			if (closeEnough && bestAngle < bestDiff) {
 				bestDiff = bestAngle;
@@ -580,7 +598,8 @@ public final class GeminiSonarSuite {
 		return bestIdx;
 	}
 
-	private boolean isLikelyOwnDepartingTorpedo(long tick, Vec3 pos, TorpedoThreat t) {
+	private boolean isLikelyOwnDepartingTorpedo(long tick, Vec3 pos, double ownNl, TorpedoThreat t) {
+		double minInitSe = Math.max(8.0, 93.0 - ownNl);
 		for (int i = ownTorpedoes.size() - 1; i >= 0; i--) {
 			var rec = ownTorpedoes.get(i);
 			if (!rec.active)
@@ -590,7 +609,7 @@ public final class GeminiSonarSuite {
 				continue;
 			double expectedBrg = GeminiMath.bearing(pos.x(), pos.y(), rec.estX, rec.estY);
 			double distToUs = GeminiMath.dist2D(pos.x(), pos.y(), rec.estX, rec.estY);
-			double brgTol = elapsed < 12.0 ? Math.toRadians(34) : Math.toRadians(18);
+			double brgTol = elapsed < 12.0 ? Math.toRadians(38) : Math.toRadians(18);
 			double diff = Math.abs(GeminiMath.angleDiff(t.bearing, expectedBrg));
 			if (elapsed < 12.0) {
 				diff = Math.min(diff, Math.abs(GeminiMath.angleDiff(t.bearing, rec.launchBearing)));
@@ -598,16 +617,16 @@ public final class GeminiSonarSuite {
 			if (diff >= brgTol)
 				continue;
 
-			boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 800;
+			boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 1850;
 			if (hasFreshRange) {
-				boolean rangeMatches = Math.abs(t.activeRange - distToUs) < 420.0;
+				boolean rangeMatches = Math.abs(t.activeRange - distToUs) < 480.0;
 				boolean receding = !Double.isFinite(t.closingSpeed) || t.closingSpeed < -1.0;
 				if (rangeMatches && receding) {
 					return true;
 				}
 			} else {
-				// Passive only: require high SE when just launched (<12s) OR strictly receding SE later!
-				if (elapsed < 12.0 && t.initialSe >= 38.0 && t.smoothedSeRate <= 0.10) {
+				// Passive only: self-noise-aware initial SE when just launched (<12s) OR strictly receding SE later!
+				if (elapsed < 12.0 && t.initialSe >= minInitSe && t.smoothedSeRate <= 0.15) {
 					return true;
 				}
 				if (elapsed >= 12.0 && distToUs > 550.0 && t.smoothedSeRate < -0.08) {
@@ -704,30 +723,19 @@ public final class GeminiSonarSuite {
 			if (t.estimatedSpeed > maxSpd)
 				maxSpd = t.estimatedSpeed;
 
-			double relFromStern = Math
-					.abs(GeminiMath.angleDiff(ownHeading, GeminiMath.normalizeBearing(t.bearing + Math.PI)));
-			boolean runningStraightAwayFast = ownSpeed >= 13.5 && relFromStern < Math.toRadians(40);
-			boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 600;
+			// Active sonar cooldown is 15s (750 ticks): keep active range valid for 28s (1400 ticks)!
+			boolean hasFreshRange = Double.isFinite(t.activeRange) && (tick - t.activeRangeTick) < 1400;
 
 			if (hasFreshRange) {
 				if (t.activeRange < minRange) {
 					minRange = t.activeRange;
 				}
-				// True terminal juke ONLY at genuine point-blank range (<155m) when closing!
-				// Above 155m, pure straight-line 15 m/s sprint maximizes fuel starvation!
+				// True point-blank vertical break ONLY below 125m on a genuinely established (>10s) closing threat!
 				boolean fastOrClosing = t.estimatedSpeed > 15.2
 						|| (Double.isFinite(t.closingSpeed) && t.closingSpeed > 1.2);
-				double tti = (Double.isFinite(t.closingSpeed) && t.closingSpeed > 1.5)
-						? (t.activeRange / t.closingSpeed) : 999.0;
-				if ((t.activeRange < 155.0 && fastOrClosing) || (t.activeRange < 195.0 && tti < 13.0)) {
-					anyImminent = true;
-				}
-			} else {
-				// Fallback ONLY before first active ping while still gliding quietly (never trigger on noisy sprint SE!)
-				boolean quietEnoughToTrustSe = ownSpeed < 9.0;
-				boolean pointBlankFast = quietEnoughToTrustSe && t.estimatedSpeed > 17.0 && t.signalExcess > 56.0
-						&& t.smoothedSeRate > 0.85;
-				if (pointBlankFast) {
+				boolean established = (tick - t.firstSeenTick) > 500;
+				boolean notReceding = !Double.isFinite(t.closingSpeed) || t.closingSpeed > 0.5;
+				if (t.activeRange < 125.0 && fastOrClosing && established && notReceding) {
 					anyImminent = true;
 				}
 			}
