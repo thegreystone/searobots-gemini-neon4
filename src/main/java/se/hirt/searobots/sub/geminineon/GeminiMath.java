@@ -87,7 +87,7 @@ public final class GeminiMath {
 	/** Peak steady-state submarine yaw rate (rad/s) at optimal rudder deflection (0.555). */
 	public static double subPeakYawRate(double speed) {
 		double v = Math.abs(speed);
-		double clMax = 2.0 * Math.PI * SUB_CFG.stallAngle();
+		double clMax = 2.0 * Math.PI * Math.sin(SUB_CFG.stallAngle());
 		double moment = 0.5 * WATER_DENSITY * v * v * SUB_CFG.rudderArea() * clMax * SUB_CFG.rudderArm();
 		double baseInertia = SUB_CFG.massSurge() * SUB_CFG.rotationalInertia();
 		double effInertia = baseInertia * (1.0 + 0.05 * v * v);
