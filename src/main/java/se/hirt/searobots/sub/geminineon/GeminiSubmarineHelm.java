@@ -151,6 +151,12 @@ public final class GeminiSubmarineHelm {
 	public void steerDirect(
 		SubmarineInput input, SubmarineOutput output, double desiredBearing, double desiredDepth,
 		PropulsionMode propMode, double targetSpeed, boolean allowBallastJuke) {
+		steerDirect(input, output, desiredBearing, desiredDepth, propMode, targetSpeed, allowBallastJuke, Double.NaN);
+	}
+
+	public void steerDirect(
+		SubmarineInput input, SubmarineOutput output, double desiredBearing, double desiredDepth,
+		PropulsionMode propMode, double targetSpeed, boolean allowBallastJuke, double avoidThreatBearing) {
 		long tick = input.tick();
 		var self = input.self();
 		var pos = self.pose().position();
@@ -196,7 +202,8 @@ public final class GeminiSubmarineHelm {
 
 		if (inShallowNow || shallowAheadClose || cliffAheadClose || shallowOnDesired) {
 			if (tick - lastSafeHeadingTick >= 8 || Double.isNaN(cachedSafeHeading)) {
-				cachedSafeHeading = findBestSafeHeading(pos.x(), pos.y(), pos.z(), desiredBearing, heading, isSprint);
+				cachedSafeHeading = findBestSafeHeading(pos.x(), pos.y(), pos.z(), desiredBearing, heading, isSprint,
+						avoidThreatBearing);
 				lastSafeHeadingTick = tick;
 			}
 			if (inShallowNow || shallowAheadClose || cliffAheadClose) {
@@ -281,6 +288,10 @@ public final class GeminiSubmarineHelm {
 		double desiredPitch = Math.clamp(Math.asin(Math.clamp(desiredVz / effectiveSpeed, -0.48, 0.48)), -maxPitchAngle,
 				maxPitchAngle);
 		desiredPitch = Math.clamp(desiredPitch - 0.07 * (vz - desiredVz), -maxPitchAngle, maxPitchAngle);
+		// Hard anti-surface-broach pitch ceiling during fast climb!
+		if (pos.z() > -68.0 && (pos.z() + vz * 8.0 > -24.0 || pos.z() > -30.0)) {
+			desiredPitch = Math.min(desiredPitch, pos.z() > -26.0 ? -Math.toRadians(6) : -Math.toRadians(2));
+		}
 
 		double pitchError = desiredPitch - pitch;
 		double planesLimit = (propMode == PropulsionMode.NAV_GLIDE && Math.abs(depthError) < 35.0) ? 0.34
@@ -289,15 +300,16 @@ public final class GeminiSubmarineHelm {
 
 		double ballastCmd = 0.5;
 		double urgentGap = (propMode == PropulsionMode.NAV_GLIDE) ? 34.0 : (isSprint ? 48.0 : 40.0);
+		boolean broachRisk = pos.z() > -65.0 && (pos.z() + vz * 8.0 > -24.0 || vz > 1.2);
 		boolean terrainClimbUrgent = immediateGap < urgentGap || (pos.z() - worstFloorAhead) < 34.0
 				|| pos.z() < config.ratedDepth() + 6.0;
-		if (terrainClimbUrgent && pos.z() < -55.0 && vz < 2.2) {
-			ballastCmd = pos.z() < -90.0 ? 0.95 : 0.72;
-			planesCmd = Math.max(planesCmd, GeminiMath.SUB_MAX_PLANES);
-		} else if (pos.z() > -45.0 && vz > 0.6) {
+		if (broachRisk) {
 			// Anti-broach guard: prevent upward momentum from slinging hull onto surface (z=0)
-			ballastCmd = 0.25;
-			planesCmd = Math.min(planesCmd, -0.25);
+			ballastCmd = pos.z() > -35.0 ? 0.15 : 0.28;
+			planesCmd = Math.min(planesCmd, -0.35);
+		} else if (terrainClimbUrgent && pos.z() < -55.0 && vz < 2.0) {
+			ballastCmd = pos.z() < -95.0 ? 0.92 : 0.68;
+			planesCmd = Math.max(planesCmd, GeminiMath.SUB_MAX_PLANES);
 		} else if (allowBallastJuke && Math.abs(depthError) > 38.0) {
 			if (depthError < -38.0 && pos.z() < -95.0 && vz < 1.8) {
 				ballastCmd = 0.85;
@@ -392,7 +404,8 @@ public final class GeminiSubmarineHelm {
 			}
 			case FLANK_SPRINT -> {
 				pulseBoosting = false;
-				throttleCmd = 1.0;
+				// Physics-optimal 180-deg escape turn throttle (TurnOpt: +37m extra distance away from threat!)
+				throttleCmd = (Math.abs(headingError) > Math.toRadians(120) && speed > 5.2) ? 0.50 : 1.0;
 				clutchEngaged = true;
 			}
 			default -> {
@@ -461,14 +474,14 @@ public final class GeminiSubmarineHelm {
 				worstFloor = Math.max(worstFloor, f);
 			}
 			double score = 0.0;
-			score -= Math.abs(offsetDeg) * 3.0;
-			score -= Math.abs(Math.toDegrees(GeminiMath.angleDiff(cand, currentHeading))) * 0.8;
+			score -= Math.abs(offsetDeg) * 3.2;
+			score -= Math.abs(Math.toDegrees(GeminiMath.angleDiff(cand, currentHeading))) * 0.35;
 			if (minBoundary < 550.0)
 				score -= (550.0 - minBoundary) * 1.6;
-			if (worstFloor > -135.0)
-				score -= (worstFloor + 135.0) * 15.0 + 380.0;
+			if (worstFloor > -95.0)
+				score -= (worstFloor + 95.0) * 16.0 + 360.0;
 			else
-				score += Math.min(-worstFloor, 420.0) * 0.45;
+				score += Math.min(-worstFloor, 420.0) * 0.35;
 
 			if (score > bestScore) {
 				bestScore = score;
@@ -519,10 +532,11 @@ public final class GeminiSubmarineHelm {
 	}
 
 	private double findBestSafeHeading(
-		double x, double y, double z, double desiredBearing, double currentHeading, boolean isSprint) {
+		double x, double y, double z, double desiredBearing, double currentHeading, boolean isSprint,
+		double avoidThreatBearing) {
 		double bestBrg = GeminiMath.bearing(x, y, 0.0, 0.0);
 		double bestScore = -Double.MAX_VALUE;
-		double deepThreshold = isSprint ? -125.0 : SHALLOW_BLOCK_LIMIT;
+		double deepThreshold = isSprint ? -95.0 : SHALLOW_BLOCK_LIMIT;
 		double curBoundary = battleArea.distanceToBoundary(x, y);
 		for (int deg = 0; deg < 360; deg += 15) {
 			double cand = Math.toRadians(deg);
@@ -547,14 +561,22 @@ public final class GeminiSubmarineHelm {
 					boundaryPenalty += 1200.0;
 				}
 			}
-			double depthReward = worstFloor < deepThreshold ? 420.0 + Math.min(200.0, (-worstFloor + deepThreshold) * 0.5)
-					: (worstFloor < -55.0 ? 40.0 - (worstFloor - deepThreshold) * 3.0 : -550.0 - worstFloor * 6.0);
-			if (worstFloor > -115.0 && worstFloor + 45.0 > z) {
+			double depthReward = worstFloor < deepThreshold ? 420.0 + Math.min(180.0, (-worstFloor + deepThreshold) * 0.4)
+					: (worstFloor < -52.0 ? 80.0 - (worstFloor - deepThreshold) * 3.0 : -650.0 - worstFloor * 8.0);
+			if (worstFloor > -95.0 && worstFloor + 45.0 > z) {
 				depthReward -= (worstFloor + 45.0 - z) * 4.0;
 			}
-			double alignPenalty = Math.abs(GeminiMath.angleDiff(cand, desiredBearing)) * 90.0
-					+ Math.abs(GeminiMath.angleDiff(cand, currentHeading)) * 45.0;
-			double score = depthReward - alignPenalty - boundaryPenalty;
+			double threatPenalty = 0.0;
+			if (Double.isFinite(avoidThreatBearing)) {
+				// NEVER let terrain avoidance steer us back INTO an incoming torpedo!
+				double cosTowardThreat = Math.cos(GeminiMath.angleDiff(cand, avoidThreatBearing));
+				if (cosTowardThreat > 0.0) {
+					threatPenalty = cosTowardThreat * 1100.0;
+				}
+			}
+			double alignPenalty = Math.abs(GeminiMath.angleDiff(cand, desiredBearing)) * 95.0
+					+ Math.abs(GeminiMath.angleDiff(cand, currentHeading)) * 35.0;
+			double score = depthReward - alignPenalty - boundaryPenalty - threatPenalty;
 			if (score > bestScore) {
 				bestScore = score;
 				bestBrg = cand;

@@ -140,16 +140,19 @@ public final class GeminiTorpedoController implements TorpedoController {
 		processActiveReturns(tick, dt, flightTime, pos, input.activeSonarReturns());
 		processPassiveContacts(tick, flightTime, pos, input.sonarContacts());
 
-		// 3. Active sonar ping schedule
+		// 3. Stealth-transit active sonar schedule: delay 220 dB pings until inside acquisition envelope (~1300m)
+		// so fast/cavitating targets (Fable, Sol, Carbon) don't hear a 2500m launch ping and run early!
 		double distToEst = GeminiMath.dist3D(pos.x(), pos.y(), pos.z(), estX, estY, estZ);
 		double distFromLaunch = GeminiMath.dist2D(pos.x(), pos.y(), launchPos.x(), launchPos.y());
 		double distFromLauncher = GeminiMath.dist2D(pos.x(), pos.y(), launcherX, launcherY);
 		double progressAlongLaunch = (pos.x() - launchPos.x()) * launchDirX + (pos.y() - launchPos.y()) * launchDirY;
 
-		boolean safeToPing = flightTime >= 5.0 && distFromLaunch > 260.0 && distFromLauncher > 280.0
-				&& (initialTargetDist < 900.0 || progressAlongLaunch > 0.25 * initialTargetDist);
-		boolean inAcquisitionZone = distToEst < 2200.0 || hasActiveLock || phase == Phase.SEARCH
-				|| (mission.mode() == GeminiMission.Mode.SNAP && distToEst < 2600.0);
+		boolean safeToPing = flightTime >= 5.0 && distFromLaunch > 260.0 && distFromLauncher > 320.0
+				&& (initialTargetDist < 900.0 || progressAlongLaunch > 0.30 * initialTargetDist);
+		double acquirePingDist = (mission.mode() == GeminiMission.Mode.SNAP) ? 1650.0
+				: Math.clamp(Math.max(1300.0, mission.uncertaintyRadius() * 2.6), 1300.0, 2100.0);
+		boolean inAcquisitionZone = distToEst < acquirePingDist || flightTime > 62.0 || hasActiveLock
+				|| phase == Phase.SEARCH;
 
 		if (safeToPing && inAcquisitionZone && input.activeSonarCooldownTicks() <= 0) {
 			output.activeSonarPing();
@@ -423,9 +426,9 @@ public final class GeminiTorpedoController implements TorpedoController {
 			launcherY = 0.3 * launcherY + 0.7 * launcherObs.y();
 		}
 
-		double initialGate = Math.max(700.0, mission.uncertaintyRadius() * 1.8 + flightTime * 15.0);
+		double initialGate = Math.max(900.0, mission.uncertaintyRadius() * 1.8 + flightTime * 17.5);
 		double lockGate = hasActiveLock ? Math.max(400.0, (tick - lastActiveTick) * dt * 20.0 + 160.0)
-				: (everLockedEnemy ? Math.max(520.0, (tick - lastActiveTick) * dt * 18.0 + 200.0) : initialGate);
+				: (everLockedEnemy ? Math.max(550.0, (tick - lastActiveTick) * dt * 18.0 + 200.0) : initialGate);
 
 		Obs best = null;
 		double bestScore = Double.POSITIVE_INFINITY;

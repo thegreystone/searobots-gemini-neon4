@@ -59,6 +59,7 @@ public final class GeminiAttackSub implements SubmarineController {
 	private long pendingLaunchTick = -10_000;
 	private double fireAimBearing;
 	private double fireAimDepth;
+	private double salvoWaitBearing;
 	private boolean salvoSecondPending;
 	private long salvoSecondDueTick = -10_000;
 	private double salvoSecondPincerRad;
@@ -80,6 +81,7 @@ public final class GeminiAttackSub implements SubmarineController {
 	private double lastDoglegTy = Double.NaN;
 
 	private Vec3 patrolTarget;
+	private long patrolTargetAssignedTick = -10_000;
 	private int patrolSectorIndex;
 	private long lastSweepTick = -10_000;
 	private boolean sweepingUpperLayer;
@@ -117,6 +119,7 @@ public final class GeminiAttackSub implements SubmarineController {
 		this.sonar = new GeminiSonarSuite(context);
 		this.state = objectives.isEmpty() ? CombatState.PATROL : CombatState.OBJECTIVES;
 		this.patrolTarget = null;
+		this.patrolTargetAssignedTick = -10_000;
 		this.patrolSectorIndex = 0;
 		this.lastTmaFlipTick = 0;
 		this.lastSweepTick = 0;
@@ -143,7 +146,7 @@ public final class GeminiAttackSub implements SubmarineController {
 		}
 
 		// 1. Update sonar intelligence
-		sonar.update(input, output);
+		sonar.update(input, output, !helm.isGlidingSilently());
 
 		// 2. Mandatory navigation objectives mode
 		if (objectiveIndex < objectives.size()) {
@@ -152,27 +155,30 @@ public final class GeminiAttackSub implements SubmarineController {
 			return;
 		}
 
-		// 3. Brief tube-clearance hold (~1.8s) while maintaining cruise momentum so torp exits fast!
-		if (tick - pendingLaunchTick < 90) {
+		// 3. Brief tube-clearance hold (~1.6s) while maintaining cruise momentum so torp exits fast!
+		if (tick - pendingLaunchTick < 80) {
 			state = CombatState.TUBE_CLEAR;
 			// Once the 2nd torpedo is already launched, begin turning smoothly toward egress while it clears the tube!
 			double holdBrg = salvoSecondPending ? fireAimBearing : egressBearing;
-			double holdSpd = salvoSecondPending ? 7.2 : 8.5;
+			double holdSpd = salvoSecondPending ? 7.6 : 8.5;
 			helm.steerDirect(input, output, holdBrg, fireAimDepth, GeminiSubmarineHelm.PropulsionMode.STEADY_CRUISE,
 					holdSpd, false);
 			output.setStatus("LAUNCH CLEAR");
 			return;
 		}
 
-		// 4. Rapid staggered 2nd-torpedo offset kill-salvo (2.6s after #1 with wider fuse + pincer offset!)
+		// 4. Staggered 2nd-torpedo kill-salvo (6.8s = ~160m separation -> ZERO salvo fratricide!)
+		// While waiting for #2, ALREADY turn toward beam-away egress (up to 84 deg off-axis) to gain +5s escape head start!
 		var threats = sonar.threatPicture(tick, self.pose().heading(), self.surgeSpeed());
 		if (salvoSecondPending) {
-			if ((threats != null && threats.anyImminent()) || self.torpedoesRemaining() <= 0) {
+			boolean abortSecond = self.torpedoesRemaining() <= 0
+					|| (threats != null && (threats.anyImminent() || threats.minActiveRange() < 1200.0));
+			if (abortSecond) {
 				salvoSecondPending = false;
 			} else if (tick >= salvoSecondDueTick) {
 				var estOpt = sonar.bestEnemyEstimate();
 				if (estOpt.isPresent()) {
-					double secondFuse = Math.min(21.0, context.config().maxFuseRadius());
+					double secondFuse = Math.min(12.5, context.config().maxFuseRadius());
 					launchSingleTorpedo(input, output, estOpt.get(), GeminiMission.Mode.KILL, secondFuse, false,
 							salvoSecondPincerRad);
 					salvoSecondPending = false;
@@ -183,8 +189,8 @@ public final class GeminiAttackSub implements SubmarineController {
 				}
 			} else {
 				state = CombatState.SALVO_WAIT;
-				helm.steerDirect(input, output, fireAimBearing, fireAimDepth,
-						GeminiSubmarineHelm.PropulsionMode.STEADY_CRUISE, 7.2, false);
+				helm.steerDirect(input, output, salvoWaitBearing, fireAimDepth,
+						GeminiSubmarineHelm.PropulsionMode.STEADY_CRUISE, 8.2, false);
 				output.setStatus("SALVO SPACING");
 				return;
 			}
@@ -222,12 +228,14 @@ public final class GeminiAttackSub implements SubmarineController {
 			return;
 		}
 
-		// 7. Target engagement / stalking / TMA
+		// 7. Target engagement / stalking / TMA (expire hopeless >160s dead tracks so we patrol & re-acquire!)
 		var estOpt = sonar.bestEnemyEstimate();
 		boolean hasBearing = Double.isFinite(sonar.lastKnownBearing()) && sonar.ticksSinceLastContact(tick) < 2500;
+		boolean usableEst = estOpt.isPresent()
+				&& (hasBearing || estOpt.get().secondsSinceFix() < 160.0 || estOpt.get().solutionQuality() >= 0.08);
 
-		if (estOpt.isPresent() || hasBearing) {
-			runEngage(input, output, estOpt.orElse(null));
+		if (usableEst || hasBearing) {
+			runEngage(input, output, usableEst ? estOpt.get() : null);
 			return;
 		}
 
@@ -292,7 +300,7 @@ public final class GeminiAttackSub implements SubmarineController {
 				targetZ = Math.max(helm.maxSafeDepth(), floor + 65.0);
 			}
 			helm.steerDirect(input, output, cutBearing, targetZ, GeminiSubmarineHelm.PropulsionMode.FLANK_SPRINT, 15.0,
-					true);
+					true, threats.swarmBearing());
 			output.setStatus("TORP JUKE");
 		} else {
 			if (Double.isNaN(cachedSprintBearing) || tick - lastSprintBearingTick >= 40) {
@@ -306,9 +314,9 @@ public final class GeminiAttackSub implements SubmarineController {
 			double floorHere = context.terrain().elevationAt(pos.x(), pos.y());
 			double safeEvadeZ = Math.clamp(Math.max(-175.0, floorHere + 75.0), helm.maxSafeDepth(), -70.0);
 
-			// Always use FLANK_SPRINT (isSprint=true!) so cavLimit/turnSlowCap NEVER stall our evasion!
+			// Always use FLANK_SPRINT with threat-aware obstacle steering!
 			helm.steerDirect(input, output, runBearing, safeEvadeZ, GeminiSubmarineHelm.PropulsionMode.FLANK_SPRINT,
-					15.0, true);
+					15.0, true, threats.swarmBearing());
 			output.setStatus("EVADE SPRINT");
 		}
 	}
@@ -369,9 +377,11 @@ public final class GeminiAttackSub implements SubmarineController {
 				boolean inKillZoneNeedFix = inKillEnvelope && (!firingSolutionReady || fixAge > 18.0)
 						&& (contSec > 10.0 || fixAge > 20.0);
 				boolean refreshDuringAlign = state == CombatState.ALIGN_FIRE && fixAge > 15.0 && uncRadius > 300.0;
+				boolean probeSilentStale = est != null && fixAge > 75.0 && estRange < 3600.0
+						&& tick - lastTacticalPingTick >= 2200L;
 
 				if (needInitialRange || counterPunchPing || finishingDamaged || inKillZoneNeedFix
-						|| refreshDuringAlign) {
+						|| refreshDuringAlign || probeSilentStale) {
 					double probeRange = (reliableRange && Double.isFinite(estRange)) ? Math.min(estRange, 3600.0)
 							: 2600.0;
 					double tx = pos.x() + Math.sin(contactBearing) * probeRange;
@@ -434,9 +444,9 @@ public final class GeminiAttackSub implements SubmarineController {
 					&& clearTurnArc) {
 				GeminiMission.Mode mode = isFinisher ? GeminiMission.Mode.FINISHER
 						: (hasCloseSnap && !hasActiveFix ? GeminiMission.Mode.SNAP : GeminiMission.Mode.KILL);
-				// Primary 8.5m fuse (~827 HP -> cripples speed to 8.4 m/s, 1.7x wider than 5m!);
+				// Primary 8.0m fuse (~847 HP -> cripples speed to 8.4 m/s);
 				// Finisher uses wide 24.0m fuse (~324 HP -> virtually undodgeable!).
-				double fuseR = isFinisher ? Math.min(24.0, context.config().maxFuseRadius()) : 8.5;
+				double fuseR = isFinisher ? Math.min(24.0, context.config().maxFuseRadius()) : 8.0;
 
 				boolean scheduleFollowup = !isFinisher && torpsLeft >= 2 && (hasActiveFix || hasMaturePassive);
 				launchSingleTorpedo(input, output, est, mode, fuseR, scheduleFollowup, 0.0);
@@ -461,7 +471,7 @@ public final class GeminiAttackSub implements SubmarineController {
 		}
 
 		// 4. SILENT OBLIQUE STALK & CLOSE (ALWAYS non-cavitating STEALTH_GLIDE -> full 55 dB torpedo warning!)
-		// Beyond 4000m: A* close cleanly. Inside 4000m: approach on 50-84 deg oblique/beam flank so we NEVER
+		// Beyond 4500m: A* close cleanly. Inside 4500m: ALWAYS approach on 52-82 deg oblique/beam flank so we NEVER
 		// get caught pointing 0 deg bow-on into an enemy salvo!
 		state = CombatState.STALK_TMA;
 
@@ -473,17 +483,21 @@ public final class GeminiAttackSub implements SubmarineController {
 			lastTmaFlipTick = tick;
 		}
 
-		double stalkDepth = chooseStealthDepth(pos.x(), pos.y(), false);
-		if (sonar.hasRecentDepth(tick) && sonar.ticksSinceLastContact(tick) > 150) {
+		boolean fastPinger = sonar.enemyIsActivePinger(tick);
+		// Against active pingers (Fable/Sol/Carbon), ride deep (-260m -> cavSpeed=10.2 m/s) so we can
+		// STEALTH_GLIDE up to 9.4 m/s (+50% faster closing!) while staying 100% non-cavitating!
+		double stalkDepth = chooseStealthDepth(pos.x(), pos.y(), fastPinger);
+		if (!fastPinger && sonar.hasRecentDepth(tick) && sonar.ticksSinceLastContact(tick) > 150) {
 			stalkDepth = Math.clamp(sonar.lastKnownDepth(), helm.maxSafeDepth(), -65.0);
 		}
 
-		boolean needAstarApproach = est == null || fixAge > 90.0 || confirmedFarAway
-				|| (reliableRange && estRange > 3900.0);
+		double knownRange = reliableRange ? estRange : minPossRange;
+		boolean needAstarApproach = est == null || fixAge > 95.0
+				|| (Double.isFinite(knownRange) && knownRange > 4500.0);
 		if (needAstarApproach) {
 			double goalX, goalY;
-			double flankAngle = (tmaLegSubPhase == 1 ? 0.65 : 0.35) * tmaLegSide;
-			if (est != null && fixAge <= 90.0 && reliableRange) {
+			double flankAngle = (tmaLegSubPhase == 1 ? 0.72 : 0.45) * tmaLegSide;
+			if (est != null && fixAge <= 95.0 && reliableRange) {
 				double leadSec = Math.clamp(estRange / 18.0, 20.0, 120.0);
 				double predX = est.x();
 				double predY = est.y();
@@ -492,11 +506,10 @@ public final class GeminiAttackSub implements SubmarineController {
 					predY += Math.cos(est.estimatedHeading()) * est.estimatedSpeed() * leadSec * 0.70;
 				}
 				double approachBrg = GeminiMath.bearing(pos.x(), pos.y(), predX, predY);
-				goalX = predX + Math.sin(GeminiMath.normalizeBearing(approachBrg + Math.PI + flankAngle)) * 1550.0;
-				goalY = predY + Math.cos(GeminiMath.normalizeBearing(approachBrg + Math.PI + flankAngle)) * 1550.0;
+				goalX = predX + Math.sin(GeminiMath.normalizeBearing(approachBrg + Math.PI + flankAngle)) * 1650.0;
+				goalY = predY + Math.cos(GeminiMath.normalizeBearing(approachBrg + Math.PI + flankAngle)) * 1650.0;
 			} else {
-				// Bearing-only or stale track: oblique approach so we don't blindly charge head-on!
-				double approachBrg = GeminiMath.normalizeBearing(contactBearing + flankAngle * 0.75);
+				double approachBrg = GeminiMath.normalizeBearing(contactBearing + flankAngle * 0.85);
 				goalX = pos.x() + Math.sin(approachBrg) * 2400.0;
 				goalY = pos.y() + Math.cos(approachBrg) * 2400.0;
 			}
@@ -506,24 +519,25 @@ public final class GeminiAttackSub implements SubmarineController {
 				goalX *= maxR / r;
 				goalY *= maxR / r;
 			}
-			double approachSpeed = (confirmedFarAway || est == null) ? 8.2 : 7.4;
+			double approachSpeed = fastPinger ? 9.4 : ((confirmedFarAway || est == null) ? 8.4 : 7.6);
 			output.publishStrategicWaypoint(new Waypoint(goalX, goalY, stalkDepth, true), Purpose.INTERCEPT);
 			helm.navigateTo(input, output, goalX, goalY, stalkDepth, GeminiSubmarineHelm.PropulsionMode.STEALTH_GLIDE,
 					approachSpeed, false);
 		} else {
-			// Inside 3900m: NEVER drive 0 deg bow-on! Approach on 52-84 deg oblique/beam flank (+650m escape bonus!)
-			double effRange = reliableRange ? estRange : (Double.isFinite(minPossRange) ? minPossRange : 3200.0);
+			// Inside 4500m: NEVER drive 0 deg bow-on! Approach on 52-84 deg oblique/beam flank (+700m escape bonus!)
+			double effRange = Double.isFinite(knownRange) ? knownRange : 3200.0;
 			double relativeAngle;
-			if (effRange > maxFireRange + 150.0) {
-				relativeAngle = (tmaLegSubPhase == 1) ? Math.toRadians(64) : Math.toRadians(50);
+			if (effRange > maxFireRange + 250.0) {
+				relativeAngle = (tmaLegSubPhase == 1) ? Math.toRadians(64) : Math.toRadians(52);
 			} else if (effRange < 720.0) {
 				relativeAngle = Math.toRadians(115);
 			} else {
 				relativeAngle = (tmaLegSubPhase == 1) ? Math.toRadians(84) : Math.toRadians(70);
 			}
 			double desiredBearing = GeminiMath.normalizeBearing(contactBearing + tmaLegSide * relativeAngle);
+			double obliqueSpeed = fastPinger ? 9.2 : 7.4;
 			helm.steerDirect(input, output, desiredBearing, stalkDepth,
-					GeminiSubmarineHelm.PropulsionMode.STEALTH_GLIDE, 7.2, false);
+					GeminiSubmarineHelm.PropulsionMode.STEALTH_GLIDE, obliqueSpeed, false);
 		}
 		output.setStatus("TMA Q" + Math.round(quality * 100.0));
 	}
@@ -533,18 +547,18 @@ public final class GeminiAttackSub implements SubmarineController {
 		double hpFrac = Math.clamp(sonar.enemyEstimatedHp() / (double) context.config().startingHp(), 0.05, 1.0);
 		double enemyMaxSpd = context.config().maxSubSpeed() * Math.sqrt(0.3 + 0.7 * hpFrac * hpFrac);
 
-		double baseRange = torpsLeft >= 5 ? 2850.0 : 2550.0;
+		double baseRange = torpsLeft >= 5 ? 2480.0 : 2300.0;
 		if (est != null && Double.isFinite(est.estimatedHeading()) && est.estimatedSpeed() >= 0.0) {
 			double tgtSpd = est.estimatedSpeed();
 			double vOpening = tgtSpd * Math.cos(GeminiMath.angleDiff(est.estimatedHeading(), contactBearing));
-			if (vOpening < -2.0) {
-				// Target closing toward us: needs 40-60s to turn 180 deg -> huge range bonus!
-				baseRange = torpsLeft >= 4 ? 3050.0 : 2800.0;
-			} else if (tgtSpd > 9.0 && vOpening > -1.5) {
-				// Fast cruiser already moving abeam/away (e.g., 12 m/s Fable): tighter range so torps catch!
-				baseRange = torpsLeft >= 5 ? 2350.0 : 2100.0;
-			} else if (vOpening > 3.0) {
-				baseRange = 2350.0;
+			if (tgtSpd > 9.0) {
+				// Fast cavitating cruiser (e.g., 12 m/s Fable/Sol): Stealth-Transit ambushes them, cap closing shot at 2580m!
+				baseRange = vOpening < -2.5 ? 2580.0 : (vOpening > 2.5 ? 2080.0 : 2350.0);
+			} else if (vOpening < -2.2) {
+				// Target closing toward us: needs 40-60s to turn 180 deg -> range bonus!
+				baseRange = torpsLeft >= 4 ? 2750.0 : 2520.0;
+			} else if (vOpening > 2.5) {
+				baseRange = 2120.0;
 			}
 		}
 
@@ -553,12 +567,12 @@ public final class GeminiAttackSub implements SubmarineController {
 			baseRange += (15.0 - enemyMaxSpd) * 190.0;
 		}
 		if (isFinisher) {
-			baseRange = Math.max(baseRange, 3200.0);
+			baseRange = Math.max(baseRange, 3150.0);
 		}
 		if (torpsLeft <= 2 && !isFinisher) {
-			baseRange -= 160.0;
+			baseRange -= 140.0;
 		}
-		return Math.clamp(baseRange, 2000.0, 3550.0);
+		return Math.clamp(baseRange, 1980.0, 3450.0);
 	}
 
 	private Vec3 getCachedDogleg(long tick, Vec3 pos, double tx, double ty, double tz) {
@@ -605,8 +619,10 @@ public final class GeminiAttackSub implements SubmarineController {
 
 		if (scheduleSecondSalvo) {
 			salvoSecondPending = true;
-			salvoSecondDueTick = tick + 200; // 4.0s spacing + 15 deg pincer -> ~6.5s (~145m) arrival separation!
-			salvoSecondPincerRad = -escSide * Math.toRadians(15);
+			// 6.8s spacing (~160m separation) + turning toward beam-away egress (82 deg off-axis) -> ZERO fratricide!
+			salvoSecondDueTick = tick + 340;
+			salvoSecondPincerRad = 0.0;
+			salvoWaitBearing = GeminiMath.normalizeBearing(contactBearing + escSide * Math.toRadians(82));
 			egressUntilTick = tick + 1500;
 		} else {
 			egressUntilTick = tick + 1400;
@@ -640,8 +656,10 @@ public final class GeminiAttackSub implements SubmarineController {
 			lastTacticalPingTick = tick;
 		}
 
-		if (patrolTarget == null || GeminiMath.dist2D(pos.x(), pos.y(), patrolTarget.x(), patrolTarget.y()) < 450.0) {
+		if (patrolTarget == null || GeminiMath.dist2D(pos.x(), pos.y(), patrolTarget.x(), patrolTarget.y()) < 450.0
+				|| tick - patrolTargetAssignedTick > 9000) {
 			patrolTarget = pickNextPatrolWaypoint(pos);
+			patrolTargetAssignedTick = tick;
 			helm.clearRoute();
 		}
 
