@@ -67,6 +67,7 @@ public final class GeminiAttackSub implements SubmarineController {
 	private long egressUntilTick = -10_000;
 	private long lastTacticalPingTick = -10_000;
 
+	private long counterSalvoSecondDueTick = -10_000;
 	private double evadeJukeSign = 1.0;
 	private double evadeDepthSign = 1.0;
 	private long jukeBurstStartTick = -10_000;
@@ -81,7 +82,8 @@ public final class GeminiAttackSub implements SubmarineController {
 	private double lastDoglegTy = Double.NaN;
 
 	private Vec3 patrolTarget;
-	private long patrolTargetAssignedTick = -10_000;
+	private long patrolProgressCheckTick = -10_000;
+	private double patrolProgressCheckDist = Double.POSITIVE_INFINITY;
 	private int patrolSectorIndex;
 	private long lastSweepTick = -10_000;
 	private boolean sweepingUpperLayer;
@@ -119,8 +121,10 @@ public final class GeminiAttackSub implements SubmarineController {
 		this.sonar = new GeminiSonarSuite(context);
 		this.state = objectives.isEmpty() ? CombatState.PATROL : CombatState.OBJECTIVES;
 		this.patrolTarget = null;
-		this.patrolTargetAssignedTick = -10_000;
+		this.patrolProgressCheckTick = -10_000;
+		this.patrolProgressCheckDist = Double.POSITIVE_INFINITY;
 		this.patrolSectorIndex = 0;
+		this.counterSalvoSecondDueTick = -10_000;
 		this.lastTmaFlipTick = 0;
 		this.lastSweepTick = 0;
 		this.lastProbePingTick = 0;
@@ -228,11 +232,19 @@ public final class GeminiAttackSub implements SubmarineController {
 			return;
 		}
 
-		// 7. Target engagement / stalking / TMA (expire hopeless >160s dead tracks so we patrol & re-acquire!)
+		// 7. Target engagement / stalking / TMA
+		// Only expire a track back to PATROL if genuinely ancient (>360s) AND far/uncertain (>4500m),
+		// so we NEVER drop a close opponent (Argon/Opus) and wander bow-on into them!
 		var estOpt = sonar.bestEnemyEstimate();
 		boolean hasBearing = Double.isFinite(sonar.lastKnownBearing()) && sonar.ticksSinceLastContact(tick) < 2500;
-		boolean usableEst = estOpt.isPresent()
-				&& (hasBearing || estOpt.get().secondsSinceFix() < 160.0 || estOpt.get().solutionQuality() >= 0.08);
+		boolean usableEst = false;
+		if (estOpt.isPresent()) {
+			var e = estOpt.get();
+			double dEst = GeminiMath.dist2D(pos.x(), pos.y(), e.x(), e.y());
+			boolean ancientFar = e.secondsSinceFix() > 360.0
+					&& (dEst > 4800.0 || e.uncertainty().uncertaintyRadius() > 4500.0);
+			usableEst = hasBearing || !ancientFar || e.solutionQuality() >= 0.08;
+		}
 
 		if (usableEst || hasBearing) {
 			runEngage(input, output, usableEst ? estOpt.get() : null);
@@ -271,13 +283,18 @@ public final class GeminiAttackSub implements SubmarineController {
 		double heading = self.pose().heading();
 
 		// During flank evasion we are already cavitating at ~135 dB, so ping actively to measure exact
-		// torpedo ranges & closing speeds (every 6.5s when close/unknown, 10s when distant).
-		long evadePingGap = (threats.minActiveRange() < 950.0 || !Double.isFinite(threats.minActiveRange())) ? 325L
+		// torpedo ranges & closing speeds (every 5.2s when close/unknown, 10s when distant).
+		long evadePingGap = (threats.minActiveRange() < 1000.0 || !Double.isFinite(threats.minActiveRange())) ? 260L
 				: 500L;
 		if (input.activeSonarCooldownTicks() <= 0 && tick - lastTacticalPingTick >= evadePingGap) {
 			output.activeSonarPing();
 			lastTacticalPingTick = tick;
 		}
+
+		// Zero-delay Snap Counter-Fire: if ambushed inside lethal range while our bow is ALREADY off-axis
+		// (<=102 deg for #1, <=128 deg for #2) and incoming threat isn't point-blank, snap-fire WITHOUT
+		// pausing or slowing EVADE SPRINT! Costs 0.0s of evasion and eliminates myT=0/0 ambush losses!
+		tryEvadeCounterFire(input, output, threats);
 
 		// Crisp 10s terminal 3D beam-cut + vertical break ONLY when a closing torpedo is truly point-blank (<155m).
 		// Above 155m, pure straight-line 15 m/s sprint maximizes opening speed and starves torp fuel!
@@ -377,8 +394,8 @@ public final class GeminiAttackSub implements SubmarineController {
 				boolean inKillZoneNeedFix = inKillEnvelope && (!firingSolutionReady || fixAge > 18.0)
 						&& (contSec > 10.0 || fixAge > 20.0);
 				boolean refreshDuringAlign = state == CombatState.ALIGN_FIRE && fixAge > 15.0 && uncRadius > 300.0;
-				boolean probeSilentStale = est != null && fixAge > 75.0 && estRange < 3600.0
-						&& tick - lastTacticalPingTick >= 2200L;
+				boolean probeSilentStale = est != null && fixAge > 45.0 && estRange < 4600.0
+						&& tick - lastTacticalPingTick >= 2000L;
 
 				if (needInitialRange || counterPunchPing || finishingDamaged || inKillZoneNeedFix
 						|| refreshDuringAlign || probeSilentStale) {
@@ -388,7 +405,7 @@ public final class GeminiAttackSub implements SubmarineController {
 					double ty = pos.y() + Math.cos(contactBearing) * probeRange;
 					double tz = estimateTargetDepth(tx, ty, pos.z(), tick);
 					double occDb = GeminiMath.estimateTerrainOcclusionDb(context.terrain(), pos, new Vec3(tx, ty, tz));
-					if (occDb < 48.0) {
+					if (occDb < 80.0 || enemyPingedRecently) {
 						output.activeSonarPing();
 						lastTacticalPingTick = tick;
 					}
@@ -492,7 +509,9 @@ public final class GeminiAttackSub implements SubmarineController {
 		}
 
 		double knownRange = reliableRange ? estRange : minPossRange;
-		boolean needAstarApproach = est == null || fixAge > 95.0
+		boolean islandBlocksDirect = est != null
+				&& GeminiMath.maxFloorAlongSegment(context.terrain(), pos.x(), pos.y(), est.x(), est.y(), 65.0) > -65.0;
+		boolean needAstarApproach = est == null || fixAge > 95.0 || islandBlocksDirect
 				|| (Double.isFinite(knownRange) && knownRange > 4500.0);
 		if (needAstarApproach) {
 			double goalX, goalY;
@@ -552,8 +571,8 @@ public final class GeminiAttackSub implements SubmarineController {
 			double tgtSpd = est.estimatedSpeed();
 			double vOpening = tgtSpd * Math.cos(GeminiMath.angleDiff(est.estimatedHeading(), contactBearing));
 			if (tgtSpd > 9.0) {
-				// Fast cavitating cruiser (e.g., 12 m/s Fable/Sol): Stealth-Transit ambushes them, cap closing shot at 2580m!
-				baseRange = vOpening < -2.5 ? 2580.0 : (vOpening > 2.5 ? 2080.0 : 2350.0);
+				// Fast cavitating cruiser: Fable orbits/kites (need <=2280m), Sol charges straight in (vOpening<-6 -> 2700m)!
+				baseRange = vOpening < -6.0 ? 2700.0 : (vOpening < -2.0 ? 2400.0 : (vOpening > 2.5 ? 2020.0 : 2250.0));
 			} else if (vOpening < -2.2) {
 				// Target closing toward us: needs 40-60s to turn 180 deg -> range bonus!
 				baseRange = torpsLeft >= 4 ? 2750.0 : 2520.0;
@@ -634,6 +653,84 @@ public final class GeminiAttackSub implements SubmarineController {
 		output.setStatus("FIRE " + mode.name());
 	}
 
+	private void tryEvadeCounterFire(
+		SubmarineInput input, SubmarineOutput output, GeminiSonarSuite.ThreatPicture threats) {
+		long tick = input.tick();
+		var self = input.self();
+		int torpsLeft = self.torpedoesRemaining();
+		if (torpsLeft <= 0 || threats.anyImminent()) {
+			counterSalvoSecondDueTick = -10_000;
+			return;
+		}
+		if (Double.isFinite(threats.minActiveRange()) && threats.minActiveRange() < 1100.0) {
+			counterSalvoSecondDueTick = -10_000;
+			return;
+		}
+		var estOpt = sonar.bestEnemyEstimate();
+		if (estOpt.isEmpty()) {
+			return;
+		}
+		var est = estOpt.get();
+		var pos = self.pose().position();
+		double heading = self.pose().heading();
+		double estRange = GeminiMath.dist2D(pos.x(), pos.y(), est.x(), est.y());
+		if (est.secondsSinceFix() > 24.0 || est.uncertainty().uncertaintyRadius() > 540.0 || estRange < 450.0) {
+			return;
+		}
+
+		boolean isSecond = counterSalvoSecondDueTick > 0 && tick >= counterSalvoSecondDueTick
+				&& tick - counterSalvoSecondDueTick < 250;
+		boolean canFirst = counterSalvoSecondDueTick < 0 && sonar.activeOwnTorpedoCount(tick) == 0
+				&& sonar.ticksSinceLastOwnLaunch(tick) > 400;
+		if (!isSecond && !canFirst) {
+			if (counterSalvoSecondDueTick > 0 && tick - counterSalvoSecondDueTick >= 250) {
+				counterSalvoSecondDueTick = -10_000;
+			}
+			return;
+		}
+
+		boolean isFinisher = sonar.enemyEstimatedHp() <= 450;
+		double maxCounterRange = isFinisher ? 3050.0 : (isSecond ? 2650.0 : 2550.0);
+		if (estRange > maxCounterRange) {
+			return;
+		}
+
+		double contactBearing = GeminiMath.bearing(pos.x(), pos.y(), est.x(), est.y());
+		double bowErr = Math.abs(GeminiMath.angleDiff(contactBearing, heading));
+		double maxBowErr = isSecond ? Math.toRadians(128) : Math.toRadians(102);
+		if (bowErr > maxBowErr || Math.abs(self.pose().pitch()) > Math.toRadians(20)) {
+			return;
+		}
+
+		boolean clearFront = GeminiMath.maxFloorAlongSegment(context.terrain(), pos.x(), pos.y(),
+				pos.x() + Math.sin(heading) * 230.0, pos.y() + Math.cos(heading) * 230.0, 35.0) < pos.z() - 14.0;
+		double midBrg = GeminiMath.normalizeBearing(heading + 0.5 * GeminiMath.angleDiff(contactBearing, heading));
+		boolean clearArc = GeminiMath.maxFloorAlongSegment(context.terrain(), pos.x(), pos.y(),
+				pos.x() + Math.sin(midBrg) * 240.0, pos.y() + Math.cos(midBrg) * 240.0, 40.0) < -18.0;
+		if (!clearFront || !clearArc) {
+			return;
+		}
+
+		double targetZ = estimateTargetDepth(est.x(), est.y(), pos.z(), tick);
+		Vec3 dogleg = getCachedDogleg(tick, pos, est.x(), est.y(), targetZ);
+		double escBrg = GeminiMath.normalizeBearing(threats.swarmBearing() + Math.PI);
+		GeminiMission.Mode mode = isFinisher ? GeminiMission.Mode.FINISHER : GeminiMission.Mode.KILL;
+		double fuseR = isFinisher ? Math.min(24.0, context.config().maxFuseRadius()) : (isSecond ? 12.5 : 8.0);
+
+		var mission = new GeminiMission(mode, est.x(), est.y(), targetZ, sonar.hasRecentDepth(tick),
+				est.estimatedHeading(), est.estimatedSpeed(), est.uncertainty().uncertaintyRadius(), pos.x(), pos.y(),
+				pos.z(), escBrg, dogleg != null ? dogleg.x() : Double.NaN, dogleg != null ? dogleg.y() : Double.NaN,
+				tick, 0.0);
+		output.launchTorpedo(new TorpedoLaunchCommand(heading, 0.0, fuseR, mission.encode()));
+		sonar.registerOwnLaunch(tick, pos, heading, est.x(), est.y(), fuseR);
+
+		if (!isSecond && !isFinisher && torpsLeft >= 2) {
+			counterSalvoSecondDueTick = tick + 340;
+		} else {
+			counterSalvoSecondDueTick = -10_000;
+		}
+	}
+
 	private void runPatrol(SubmarineInput input, SubmarineOutput output) {
 		long tick = input.tick();
 		var pos = input.self().pose().position();
@@ -656,10 +753,21 @@ public final class GeminiAttackSub implements SubmarineController {
 			lastTacticalPingTick = tick;
 		}
 
-		if (patrolTarget == null || GeminiMath.dist2D(pos.x(), pos.y(), patrolTarget.x(), patrolTarget.y()) < 450.0
-				|| tick - patrolTargetAssignedTick > 9000) {
+		double curPatrolDist = patrolTarget != null
+				? GeminiMath.dist2D(pos.x(), pos.y(), patrolTarget.x(), patrolTarget.y()) : Double.POSITIVE_INFINITY;
+		boolean patrolStuck = false;
+		if (patrolTarget != null && tick - patrolProgressCheckTick >= 6000) {
+			if (patrolProgressCheckDist - curPatrolDist < 350.0) {
+				patrolStuck = true;
+			} else {
+				patrolProgressCheckTick = tick;
+				patrolProgressCheckDist = curPatrolDist;
+			}
+		}
+		if (patrolTarget == null || curPatrolDist < 450.0 || patrolStuck) {
 			patrolTarget = pickNextPatrolWaypoint(pos);
-			patrolTargetAssignedTick = tick;
+			patrolProgressCheckTick = tick;
+			patrolProgressCheckDist = GeminiMath.dist2D(pos.x(), pos.y(), patrolTarget.x(), patrolTarget.y());
 			helm.clearRoute();
 		}
 

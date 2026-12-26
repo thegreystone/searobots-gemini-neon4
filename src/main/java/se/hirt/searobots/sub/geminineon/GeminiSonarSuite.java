@@ -480,6 +480,14 @@ public final class GeminiSonarSuite {
 			}
 		}
 
+		// Dead/sinking fuel-exhausted torpedo filter (fuel is 240s max; dead torps sink at <5 m/s for 2 min!)
+		if (age > 246.0 || (age > 25.0 && t.estimatedSpeed > 0.0 && t.estimatedSpeed < 5.5
+				&& (!hasFreshRange || t.activeRange > 250.0))) {
+			t.isActiveThreat = false;
+			t.threatScore = 0.0;
+			return;
+		}
+
 		// Physics fuel-starvation filter: ignore harass torpedoes fired from 4000-5500m that cannot catch us!
 		if (hasFreshRange) {
 			boolean cannotReachEvenStationary = t.activeRange > remFuelMax * 23.2 + 120.0;
@@ -541,22 +549,28 @@ public final class GeminiSonarSuite {
 			if (!rec.active || isOwnRecordAlreadyClaimed(i))
 				continue;
 			double elapsed = (tick - rec.launchTick) * 0.02;
-			if (elapsed < 2.2 || elapsed > 9.0)
+			if (elapsed < 1.8 || elapsed > 12.0)
 				continue;
 			double expBrg = GeminiMath.bearing(pos.x(), pos.y(), rec.estX, rec.estY);
+			double tgtBrg = GeminiMath.bearing(pos.x(), pos.y(), rec.targetX, rec.targetY);
 			double diffEst = Math.abs(GeminiMath.angleDiff(t.bearing, expBrg));
 			double diffLaunch = Math.abs(GeminiMath.angleDiff(t.bearing, rec.launchBearing));
-			double bestAngle = Math.min(diffEst, diffLaunch);
-			if (bestAngle >= Math.toRadians(28))
+			double diffTgt = Math.abs(GeminiMath.angleDiff(t.bearing, tgtBrg));
+			double bestAngle = Math.min(Math.min(diffEst, diffLaunch), diffTgt);
+			// Off-axis launches curve up to 90 deg from launchBearing -> targetBearing; check mid-arc too!
+			double midArcBrg = GeminiMath.normalizeBearing(
+					rec.launchBearing + 0.5 * GeminiMath.angleDiff(tgtBrg, rec.launchBearing));
+			bestAngle = Math.min(bestAngle, Math.abs(GeminiMath.angleDiff(t.bearing, midArcBrg)));
+			if (bestAngle >= Math.toRadians(48))
 				continue;
 
 			boolean closeEnough;
 			if (c.isActive() && c.range() > 0.0) {
-				closeEnough = c.range() < elapsed * 24.0 + 130.0;
+				closeEnough = c.range() < elapsed * 25.0 + 180.0;
 			} else {
-				// Just exited bow tube (2.2-9s): strong SE (>28 dB) and NOT already cruising at 21+ m/s!
-				boolean speedConsistent = c.estimatedSpeed() <= 0.0 || c.estimatedSpeed() < 19.5 || elapsed > 6.5;
-				closeEnough = c.signalExcess() >= 28.0 && speedConsistent;
+				// Just exited bow tube (1.8-12s): strong SE (>25 dB) and NOT already cruising at 21+ m/s right at launch!
+				boolean speedConsistent = c.estimatedSpeed() <= 0.0 || c.estimatedSpeed() < 19.5 || elapsed > 6.0;
+				closeEnough = c.signalExcess() >= 25.0 && speedConsistent;
 			}
 			if (closeEnough && bestAngle < bestDiff) {
 				bestDiff = bestAngle;

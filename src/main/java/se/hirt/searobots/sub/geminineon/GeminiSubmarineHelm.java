@@ -289,8 +289,8 @@ public final class GeminiSubmarineHelm {
 				maxPitchAngle);
 		desiredPitch = Math.clamp(desiredPitch - 0.07 * (vz - desiredVz), -maxPitchAngle, maxPitchAngle);
 		// Hard anti-surface-broach pitch ceiling during fast climb!
-		if (pos.z() > -68.0 && (pos.z() + vz * 8.0 > -24.0 || pos.z() > -30.0)) {
-			desiredPitch = Math.min(desiredPitch, pos.z() > -26.0 ? -Math.toRadians(6) : -Math.toRadians(2));
+		if (pos.z() > -72.0 && (pos.z() + vz * 9.0 > -28.0 || pos.z() > -32.0)) {
+			desiredPitch = Math.min(desiredPitch, pos.z() > -28.0 ? -Math.toRadians(7) : -Math.toRadians(3));
 		}
 
 		double pitchError = desiredPitch - pitch;
@@ -300,15 +300,15 @@ public final class GeminiSubmarineHelm {
 
 		double ballastCmd = 0.5;
 		double urgentGap = (propMode == PropulsionMode.NAV_GLIDE) ? 34.0 : (isSprint ? 48.0 : 40.0);
-		boolean broachRisk = pos.z() > -65.0 && (pos.z() + vz * 8.0 > -24.0 || vz > 1.2);
+		boolean broachRisk = pos.z() > -70.0 && (pos.z() + vz * 9.0 > -28.0 || (pos.z() > -45.0 && vz > 0.55));
 		boolean terrainClimbUrgent = immediateGap < urgentGap || (pos.z() - worstFloorAhead) < 34.0
 				|| pos.z() < config.ratedDepth() + 6.0;
 		if (broachRisk) {
 			// Anti-broach guard: prevent upward momentum from slinging hull onto surface (z=0)
-			ballastCmd = pos.z() > -35.0 ? 0.15 : 0.28;
-			planesCmd = Math.min(planesCmd, -0.35);
-		} else if (terrainClimbUrgent && pos.z() < -55.0 && vz < 2.0) {
-			ballastCmd = pos.z() < -95.0 ? 0.92 : 0.68;
+			ballastCmd = pos.z() > -38.0 ? 0.12 : 0.25;
+			planesCmd = Math.min(planesCmd, -0.38);
+		} else if (terrainClimbUrgent && pos.z() < -58.0 && vz < 1.8) {
+			ballastCmd = pos.z() < -105.0 ? 0.90 : 0.65;
 			planesCmd = Math.max(planesCmd, GeminiMath.SUB_MAX_PLANES);
 		} else if (allowBallastJuke && Math.abs(depthError) > 38.0) {
 			if (depthError < -38.0 && pos.z() < -95.0 && vz < 1.8) {
@@ -456,32 +456,33 @@ public final class GeminiSubmarineHelm {
 		double bestBrg = away;
 		double bestScore = -Double.MAX_VALUE;
 
-		for (int offsetDeg = -75; offsetDeg <= 75; offsetDeg += 15) {
+		// Wide +-95 deg scan out to 1950m so we bend cleanly around seamounts into deep water at full 15 m/s!
+		for (int offsetDeg = -95; offsetDeg <= 95; offsetDeg += 15) {
 			double cand = GeminiMath.normalizeBearing(away + Math.toRadians(offsetDeg));
 			double sinC = Math.sin(cand), cosC = Math.cos(cand);
 			double worstFloor = -1000.0;
 			double minBoundary = Double.MAX_VALUE;
-			for (double d = 150.0; d <= 1650.0; d += 220.0) {
+			for (double d = 150.0; d <= 1950.0; d += 200.0) {
 				double px = x + sinC * d;
 				double py = y + cosC * d;
 				minBoundary = Math.min(minBoundary, battleArea.distanceToBoundary(px, py));
 				double f = terrain.elevationAt(px, py);
-				if (d <= 900.0) {
-					double fL = terrain.elevationAt(px - cosC * 40.0, py + sinC * 40.0);
-					double fR = terrain.elevationAt(px + cosC * 40.0, py - sinC * 40.0);
+				if (d <= 1000.0) {
+					double fL = terrain.elevationAt(px - cosC * 45.0, py + sinC * 45.0);
+					double fR = terrain.elevationAt(px + cosC * 45.0, py - sinC * 45.0);
 					f = Math.max(f, Math.max(fL, fR));
 				}
 				worstFloor = Math.max(worstFloor, f);
 			}
 			double score = 0.0;
-			score -= Math.abs(offsetDeg) * 3.2;
-			score -= Math.abs(Math.toDegrees(GeminiMath.angleDiff(cand, currentHeading))) * 0.35;
-			if (minBoundary < 550.0)
-				score -= (550.0 - minBoundary) * 1.6;
-			if (worstFloor > -95.0)
-				score -= (worstFloor + 95.0) * 16.0 + 360.0;
+			score -= Math.abs(offsetDeg) * 3.0;
+			score -= Math.abs(Math.toDegrees(GeminiMath.angleDiff(cand, currentHeading))) * 0.45;
+			if (minBoundary < 600.0)
+				score -= (600.0 - minBoundary) * 1.8;
+			if (worstFloor > -135.0)
+				score -= (worstFloor + 135.0) * 18.0 + 420.0;
 			else
-				score += Math.min(-worstFloor, 420.0) * 0.35;
+				score += Math.min(-worstFloor, 420.0) * 0.45;
 
 			if (score > bestScore) {
 				bestScore = score;
@@ -536,21 +537,21 @@ public final class GeminiSubmarineHelm {
 		double avoidThreatBearing) {
 		double bestBrg = GeminiMath.bearing(x, y, 0.0, 0.0);
 		double bestScore = -Double.MAX_VALUE;
-		double deepThreshold = isSprint ? -95.0 : SHALLOW_BLOCK_LIMIT;
+		double deepThreshold = isSprint ? -125.0 : SHALLOW_BLOCK_LIMIT;
 		double curBoundary = battleArea.distanceToBoundary(x, y);
 		for (int deg = 0; deg < 360; deg += 15) {
 			double cand = Math.toRadians(deg);
 			double sinC = Math.sin(cand), cosC = Math.cos(cand);
 			double worstFloor = -1000.0;
 			double minBoundary = curBoundary;
-			for (double d = 80.0; d <= 640.0; d += 80.0) {
+			for (double d = 80.0; d <= 720.0; d += 80.0) {
 				double px = x + sinC * d;
 				double py = y + cosC * d;
 				minBoundary = Math.min(minBoundary, battleArea.distanceToBoundary(px, py));
 				double f = terrain.elevationAt(px, py);
-				if (d <= 320.0) {
-					f = Math.max(f, terrain.elevationAt(px - cosC * 36.0, py + sinC * 36.0));
-					f = Math.max(f, terrain.elevationAt(px + cosC * 36.0, py - sinC * 36.0));
+				if (d <= 360.0) {
+					f = Math.max(f, terrain.elevationAt(px - cosC * 40.0, py + sinC * 40.0));
+					f = Math.max(f, terrain.elevationAt(px + cosC * 40.0, py - sinC * 40.0));
 				}
 				worstFloor = Math.max(worstFloor, f);
 			}
@@ -561,21 +562,21 @@ public final class GeminiSubmarineHelm {
 					boundaryPenalty += 1200.0;
 				}
 			}
-			double depthReward = worstFloor < deepThreshold ? 420.0 + Math.min(180.0, (-worstFloor + deepThreshold) * 0.4)
-					: (worstFloor < -52.0 ? 80.0 - (worstFloor - deepThreshold) * 3.0 : -650.0 - worstFloor * 8.0);
-			if (worstFloor > -95.0 && worstFloor + 45.0 > z) {
-				depthReward -= (worstFloor + 45.0 - z) * 4.0;
+			double depthReward = worstFloor < deepThreshold ? 450.0 + Math.min(200.0, (-worstFloor + deepThreshold) * 0.5)
+					: (worstFloor < -58.0 ? 20.0 - (worstFloor - deepThreshold) * 4.5 : -750.0 - worstFloor * 10.0);
+			if (worstFloor > -125.0 && worstFloor + 50.0 > z) {
+				depthReward -= (worstFloor + 50.0 - z) * 4.5;
 			}
 			double threatPenalty = 0.0;
 			if (Double.isFinite(avoidThreatBearing)) {
-				// NEVER let terrain avoidance steer us back INTO an incoming torpedo!
+				// Strongly prefer sliding sideways/away around terrain, while NEVER choosing a shallow shoal over turning!
 				double cosTowardThreat = Math.cos(GeminiMath.angleDiff(cand, avoidThreatBearing));
 				if (cosTowardThreat > 0.0) {
-					threatPenalty = cosTowardThreat * 1100.0;
+					threatPenalty = cosTowardThreat * 480.0;
 				}
 			}
-			double alignPenalty = Math.abs(GeminiMath.angleDiff(cand, desiredBearing)) * 95.0
-					+ Math.abs(GeminiMath.angleDiff(cand, currentHeading)) * 35.0;
+			double alignPenalty = Math.abs(GeminiMath.angleDiff(cand, desiredBearing)) * 90.0
+					+ Math.abs(GeminiMath.angleDiff(cand, currentHeading)) * 40.0;
 			double score = depthReward - alignPenalty - boundaryPenalty - threatPenalty;
 			if (score > bestScore) {
 				bestScore = score;
