@@ -140,16 +140,24 @@ public final class GeminiTorpedoController implements TorpedoController {
 		processActiveReturns(tick, dt, flightTime, pos, input.activeSonarReturns());
 		processPassiveContacts(tick, flightTime, pos, input.sonarContacts());
 
-		// 3. Active sonar ping schedule
+		// 3. Adaptive stealth-transit active sonar schedule: delay 220 dB pings until inside acquisition envelope
+		// (~1300m) vs quiet subs, but ping early vs fast/evading (>8.5 m/s) or diverging passive targets!
 		double distToEst = GeminiMath.dist3D(pos.x(), pos.y(), pos.z(), estX, estY, estZ);
 		double distFromLaunch = GeminiMath.dist2D(pos.x(), pos.y(), launchPos.x(), launchPos.y());
 		double distFromLauncher = GeminiMath.dist2D(pos.x(), pos.y(), launcherX, launcherY);
 		double progressAlongLaunch = (pos.x() - launchPos.x()) * launchDirX + (pos.y() - launchPos.y()) * launchDirY;
 
-		boolean safeToPing = flightTime >= 5.0 && distFromLaunch > 260.0 && distFromLauncher > 280.0
-				&& (initialTargetDist < 900.0 || progressAlongLaunch > 0.25 * initialTargetDist);
-		boolean inAcquisitionZone = distToEst < 2200.0 || hasActiveLock || phase == Phase.SEARCH
-				|| (mission.mode() == GeminiMission.Mode.SNAP && distToEst < 2600.0);
+		boolean safeToPing = flightTime >= 5.0 && distFromLaunch > 260.0 && distFromLauncher > 320.0
+				&& (initialTargetDist < 900.0 || progressAlongLaunch > 0.30 * initialTargetDist);
+		boolean fastTarget = mission.targetSpeed() > 8.5;
+		boolean passiveDiverged = Double.isFinite(lastPassiveBearing) && (tick - lastPassiveTick) * dt < 3.0
+				&& flightTime > 15.0
+				&& Math.abs(GeminiMath.angleDiff(lastPassiveBearing,
+						GeminiMath.bearing(pos.x(), pos.y(), estX, estY))) > Math.toRadians(16);
+		double acquirePingDist = (mission.mode() == GeminiMission.Mode.SNAP || fastTarget) ? 2300.0
+				: Math.clamp(Math.max(1300.0, mission.uncertaintyRadius() * 2.6), 1300.0, 2100.0);
+		boolean inAcquisitionZone = distToEst < acquirePingDist || flightTime > (fastTarget ? 18.0 : 62.0)
+				|| hasActiveLock || phase == Phase.SEARCH || passiveDiverged;
 
 		if (safeToPing && inAcquisitionZone && input.activeSonarCooldownTicks() <= 0) {
 			output.activeSonarPing();
@@ -214,18 +222,20 @@ public final class GeminiTorpedoController implements TorpedoController {
 			aimPoint = new Vec3(mission.waypointX(), mission.waypointY(), wpZ);
 		}
 		case TRANSIT -> {
-			double leadCap = Math.min(22.0, distToEst / Math.max(speed, 14.0));
-			aimPoint = GeminiMath.solveIntercept3D(pos.x(), pos.y(), pos.z(), curX, curY, Math.max(speed, 19.0), estX,
-					estY, estZ, estVx, estVy, 0.0, leadCap);
+			double leadCap = Math.min(22.0, distToEst / Math.max(speed, 16.0));
+			Vec3 baseAim = GeminiMath.solveIntercept3D(pos.x(), pos.y(), pos.z(), curX, curY, Math.max(speed, 20.0),
+					estX, estY, estZ, estVx, estVy, 0.0, leadCap);
+			aimPoint = applyPincerOffset(pos, baseAim, distToEst, flightTime);
 		}
 		case HOMING, TERMINAL -> {
-			double effectiveSpeed = Math.max(speed, 15.0);
+			double effectiveSpeed = Math.max(speed, 17.0);
 			double maxLead = (phase == Phase.TERMINAL) ? Math.min(12.0, distToEst / effectiveSpeed * 1.15)
 					: Math.min(26.0, distToEst / effectiveSpeed * 1.15);
 			double closeTaper = distToEst < 55.0 ? Math.clamp((distToEst - 15.0) / 40.0, 0.25, 1.0) : 1.0;
 			double velTrust = (activeFixCount >= 3 ? 1.0 : (activeFixCount == 2 ? 0.80 : 0.45)) * closeTaper;
-			aimPoint = GeminiMath.solveIntercept3D(pos.x(), pos.y(), pos.z(), curX, curY, effectiveSpeed, estX, estY,
-					estZ, estVx * velTrust, estVy * velTrust, estVz * velTrust, maxLead);
+			Vec3 baseAim = GeminiMath.solveIntercept3D(pos.x(), pos.y(), pos.z(), curX, curY, effectiveSpeed, estX,
+					estY, estZ, estVx * velTrust, estVy * velTrust, estVz * velTrust, maxLead);
+			aimPoint = (phase == Phase.HOMING) ? applyPincerOffset(pos, baseAim, distToEst, flightTime) : baseAim;
 		}
 		case REATTACK -> {
 			aimPoint = GeminiMath.solveIntercept3D(pos.x(), pos.y(), pos.z(), curX, curY, Math.max(speed, 11.0), estX,
@@ -301,6 +311,17 @@ public final class GeminiTorpedoController implements TorpedoController {
 		double planesCmd = GeminiMath.computeOptimalAxisCommand(pitchError, pitchRate, maxPitchRate,
 				GeminiMath.TORP_PITCH_TAU, GeminiMath.TORP_MAX_PLANES, Math.toRadians(9));
 
+		// Low-drag fin smoothing during cruise/long-range homing: damp tiny noise jitter (<1.2 deg)
+		// to keep fin induced drag near zero and sustain ~22.8 m/s top speed!
+		if (distToEst > 300.0 && !urgentClimb) {
+			if (Math.abs(headingError) < Math.toRadians(1.2) && Math.abs(yawRate) < 0.015) {
+				rudderCmd *= 0.25;
+			}
+			if (Math.abs(pitchError) < Math.toRadians(1.5) && Math.abs(pitchRate) < 0.015) {
+				planesCmd *= 0.25;
+			}
+		}
+
 		double cosP = Math.cos(pitch);
 		double combined = Math.hypot(rudderCmd * cosP, planesCmd);
 		double budget = GeminiMath.TORP_MAX_RUDDER;
@@ -315,13 +336,12 @@ public final class GeminiTorpedoController implements TorpedoController {
 			}
 		}
 
-		// 8. Speed / fuel management
+		// 8. Bang-bang fuel-optimal speed control (engine burns flat dt whenever throttle > 0!)
+		// Hold full 1.0 throttle during launch turn & homing; only coast (0.0) in tight close-in reattack!
 		double absHeadingErr = Math.abs(headingError);
 		if (phase != Phase.REATTACK && phase != Phase.SEARCH) {
-			if (distToEst < 380.0 && absHeadingErr > Math.toRadians(42)) {
-				desiredSpeed = 7.5;
-			} else if (distToEst < 850.0 && absHeadingErr > Math.toRadians(65)) {
-				desiredSpeed = 10.0;
+			if (distToEst < 230.0 && absHeadingErr > Math.toRadians(62) && flightTime > 12.0) {
+				desiredSpeed = 8.0;
 			} else {
 				desiredSpeed = 23.0;
 			}
@@ -332,20 +352,20 @@ public final class GeminiTorpedoController implements TorpedoController {
 			throttleCmd = 1.0;
 		} else if (desiredSpeed >= 22.0) {
 			throttleCmd = 1.0;
-		} else if (speed > desiredSpeed + 0.8) {
-			throttleCmd = 0.0;
-		} else if (speed < desiredSpeed - 0.5) {
-			throttleCmd = 1.0;
+		} else if (speed > desiredSpeed + 0.6) {
+			throttleCmd = 0.0; // ZERO fuel burn while coasting down for tight turn!
+		} else if (speed < desiredSpeed - 0.8) {
+			throttleCmd = 1.0; // Full thrust burst for max meters/sec-of-fuel!
 		} else {
-			throttleCmd = Math.clamp((desiredSpeed / 23.0) * (desiredSpeed / 23.0), 0.2, 1.0);
+			throttleCmd = 0.0;
 		}
 
-		// 9. Emergency manual detonation fallback
-		if (flightTime > 6.0 && distFromLauncher > 450.0 && !isInLauncherHemisphere(pos.x(), pos.y()) && freshActive) {
-			boolean dyingNextToTarget = (input.fuelRemaining() < 0.6 || speed < 3.6) && lastActiveRange < 38.0;
-			boolean lateMissedPass = input.fuelRemaining() < 14.0 && prevActiveRange < 18.0
-					&& lastActiveRange > prevActiveRange + 1.5 && lastActiveRange < 24.0;
-			if (dyingNextToTarget || lateMissedPass) {
+		// 9. Smart manual detonation fallback (only when genuinely out of fuel / post-CPA with low fuel!)
+		if (flightTime > 6.0 && distFromLauncher > 420.0 && !isInLauncherHemisphere(pos.x(), pos.y()) && freshActive) {
+			boolean dyingNextToTarget = (input.fuelRemaining() < 0.6 || speed < 3.6) && lastActiveRange < 54.0;
+			boolean grazingPass = input.fuelRemaining() < 15.0 && prevActiveRange < 24.0
+					&& lastActiveRange > prevActiveRange + 2.5 && lastActiveRange < 34.0;
+			if (dyingNextToTarget || grazingPass) {
 				output.detonate();
 			}
 		}
@@ -411,9 +431,9 @@ public final class GeminiTorpedoController implements TorpedoController {
 			launcherY = 0.3 * launcherY + 0.7 * launcherObs.y();
 		}
 
-		double initialGate = Math.max(700.0, mission.uncertaintyRadius() * 1.8 + flightTime * 15.0);
+		double initialGate = Math.max(1250.0, mission.uncertaintyRadius() * 2.0 + flightTime * 22.0);
 		double lockGate = hasActiveLock ? Math.max(400.0, (tick - lastActiveTick) * dt * 20.0 + 160.0)
-				: (everLockedEnemy ? Math.max(520.0, (tick - lastActiveTick) * dt * 18.0 + 200.0) : initialGate);
+				: (everLockedEnemy ? Math.max(550.0, (tick - lastActiveTick) * dt * 18.0 + 200.0) : initialGate);
 
 		Obs best = null;
 		double bestScore = Double.POSITIVE_INFINITY;
@@ -476,11 +496,12 @@ public final class GeminiTorpedoController implements TorpedoController {
 
 			double maneuverBoost = errHoriz > 2.2 * expectedNoise ? 0.16 : 0.0;
 			double alpha = Math.clamp((r < 500.0 ? 0.82 : (r < 1200.0 ? 0.66 : 0.50)) + maneuverBoost, 0.42, 0.92);
+			double alphaZ = r < 500.0 ? 0.72 : 0.38;
 			double beta = Math.clamp((r < 500.0 ? 0.34 : (r < 1200.0 ? 0.26 : 0.18)) + maneuverBoost * 0.7, 0.14, 0.52);
 
 			estX += alpha * ex;
 			estY += alpha * ey;
-			estZ += alpha * ez;
+			estZ += alphaZ * ez;
 
 			if (activeFixCount == 2) {
 				estVx = 0.30 * estVx + 0.70 * (ex / elapsed);
@@ -601,6 +622,23 @@ public final class GeminiTorpedoController implements TorpedoController {
 			}
 		}
 		return bestBrg;
+	}
+
+	private Vec3 applyPincerOffset(Vec3 pos, Vec3 baseAim, double distToEst, double flightTime) {
+		double pincer = mission.pincerOffsetRad();
+		if (Math.abs(pincer) < 1e-3 || flightTime < 5.0 || distToEst < 480.0) {
+			return baseAim;
+		}
+		// Taper lateral pincer offset smoothly to 0 between 950m and 480m -> arrives 5-6s later from a flanking angle!
+		double factor = Math.clamp((distToEst - 480.0) / 470.0, 0.0, 1.0);
+		double dx = baseAim.x() - pos.x();
+		double dy = baseAim.y() - pos.y();
+		double d = Math.hypot(dx, dy);
+		if (d < 50.0) {
+			return baseAim;
+		}
+		double brg = GeminiMath.normalizeBearing(Math.atan2(dx, dy) + pincer * factor);
+		return new Vec3(pos.x() + Math.sin(brg) * d, pos.y() + Math.cos(brg) * d, baseAim.z());
 	}
 
 	private double clampOperationalDepth(double x, double y, double z, double clearance) {
